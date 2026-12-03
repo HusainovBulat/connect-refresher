@@ -1,6 +1,11 @@
 # connect-refresher
 
-Sends a POST request to a set URL at a set interval, with set headers and body.
+Keeps a captive-portal session alive: sends a POST request (the login) with set headers and body
+when the session is lost, and/or at a set interval.
+
+With `check_url` it GETs that address every `check_interval`; when the answer is not 2xx or does not
+contain `check_expect`, it sends the login at once and checks again. Only state changes are logged
+(`session lost`, `login ok`, `session restored`). With `interval` it also sends the login on a timer.
 
 ## Configuration
 
@@ -8,8 +13,16 @@ Copy `config.example.json` to `config.json` and fill it in:
 
 | Field               | Required | Description                                                    |
 |---------------------|----------|----------------------------------------------------------------|
-| `url`               | yes      | Address to send the request to                                 |
-| `interval`          | yes      | How often to send: `"30s"`, `"5m"`, `"1h30m"`                  |
+| `url`               | yes      | Address to send the request (POST) to                          |
+| `check_url`         | *        | Address to GET to find out whether the session is alive        |
+| `check_interval`    | no       | How often to check, default `"1m"`                             |
+| `check_expect`      | no       | Text the check answer must contain, e.g. `"\"result\":true"`   |
+| `interval`          | *        | Send the POST on a timer: `"30s"`, `"5m"`, `"1h30m"`           |
+
+\* at least one of `check_url` and `interval`.
+
+| Field               | Required | Description                                                    |
+|---------------------|----------|----------------------------------------------------------------|
 | `timeout`           | no       | Request timeout, default `"30s"`                               |
 | `headers`           | no       | Request headers (`{"Name": "value"}`)                          |
 | `body`              | no       | Request body as a string                                       |

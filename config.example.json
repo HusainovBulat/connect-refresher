@@ -1,12 +1,14 @@
 {
-  "url": "https://httpbin.org/post",
-  "interval": "5m",
+  "url": "https://portal.example.com/api/account/login",
+  "check_url": "https://portal.example.com/api/session/",
+  "check_interval": "1m",
+  "check_expect": "\"result\":true",
   "timeout": "30s",
   "run_on_start": true,
   "headers": {
     "Content-Type": "application/json",
-    "Authorization": "Bearer CHANGE_ME"
+    "Accept": "application/json"
   },
-  "body": "{\"action\": \"refresh\"}",
-  "log_response_body": false
+  "body": "{\"username\":\"CHANGE_ME\",\"password\":\"CHANGE_ME\"}",
+  "log_response_body": true
 }
