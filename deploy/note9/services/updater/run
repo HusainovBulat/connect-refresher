@@ -1,0 +1,4 @@
+#!/bin/sh
+# Installs new releases from GitHub Releases every UPDATE_INTERVAL seconds (updater.env, optional).
+exec 2>&1
+exec /opt/services/connect-refresher/bin/connect-refresher-update --loop

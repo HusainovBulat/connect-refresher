@@ -1,0 +1,159 @@
+#!/bin/bash
+# Installs new releases of connect-refresher from GitHub Releases (Note9, Ubuntu chroot).
+#   connect-refresher-update             one pass
+#   connect-refresher-update --loop      endless loop, one pass every UPDATE_INTERVAL seconds (runit service "updater")
+#   connect-refresher-update rollback    switch to the previous installed release and pin it (auto-update off)
+#   connect-refresher-update pin|unpin   turn auto-update off / on
+#   connect-refresher-update versions    installed releases
+#
+# A pass: latest release of github.com/<GITHUB_OWNER>/connect-refresher (CI creates it on every push to
+# "prod") -> download connect-refresher-linux-arm64, check SHA256SUMS -> releases/<tag>/ -> switch
+# releases/current, restart the service -> still running after HEALTH_WAIT s = done, otherwise switch
+# back and mark <tag>.failed (not retried).
+set -uo pipefail
+
+P=/opt/services/connect-refresher
+REL=$P/releases
+NAME=connect-refresher
+SVC=refresher
+LOCK=/run/connect-refresher-update.lock
+export SVDIR=$P/services
+
+log() { echo "$(date '+%Y-%m-%d %H:%M:%S') $*"; }
+
+load_conf() {
+  if [ -f "$P/updater.env" ]; then
+    set -a
+    . "$P/updater.env"
+    set +a
+  fi
+  : "${GITHUB_OWNER:=HusainovBulat}" "${UPDATE_INTERVAL:=300}" "${HEALTH_WAIT:=30}"
+  : "${KEEP_RELEASES:=3}" "${GITHUB_TOKEN:=}"
+}
+
+# The repository is public: the token is optional (it only raises the API rate limit).
+auth() { [ -n "$GITHUB_TOKEN" ] && printf '%s\n' "-H" "Authorization: Bearer $GITHUB_TOKEN"; }
+
+api() {
+  local a=()
+  mapfile -t a < <(auth)
+  curl -fsS --max-time 30 "${a[@]}" \
+    -H "Accept: application/vnd.github+json" \
+    -H "X-GitHub-Api-Version: 2022-11-28" \
+    "https://api.github.com/$1"
+}
+
+fetch_asset() {
+  local a=()
+  mapfile -t a < <(auth)
+  curl -fsSL --max-time 300 "${a[@]}" -H "Accept: application/octet-stream" -o "$2" "$1"
+}
+
+current_tag() { readlink "$REL/current" 2>/dev/null || true; }
+
+activate() { ln -sfn "$1" "$REL/current.tmp" && mv -Tf "$REL/current.tmp" "$REL/current"; }
+
+restart_svc() { [ -f "$SVDIR/$SVC/down" ] || sv -w 20 force-restart "$SVC" >/dev/null; }
+
+# Service up for most of HEALTH_WAIT (runit restarts a crashing one, so its uptime stays small).
+healthy() {
+  local s up=-1
+  [ -f "$SVDIR/$SVC/down" ] && return 0
+  sleep "$HEALTH_WAIT"
+  s=$(sv status "$SVC" 2>/dev/null)
+  [[ $s =~ ^run:\ [^:]+:\ \(pid\ [0-9]+\)\ ([0-9]+)s ]] && up=${BASH_REMATCH[1]}
+  [ "$up" -ge $((HEALTH_WAIT - 5)) ] || { log "service $SVC is not stable (uptime ${up}s)"; return 1; }
+}
+
+download() {
+  local tag=$1 rel=$2 asset=$NAME-linux-arm64 tmp=$REL/.download url_bin url_sum
+  url_bin=$(jq -r --arg n "$asset" '.assets[] | select(.name == $n) | .url' <<<"$rel")
+  url_sum=$(jq -r '.assets[] | select(.name == "SHA256SUMS") | .url' <<<"$rel")
+  if [ -z "$url_bin" ] || [ -z "$url_sum" ]; then
+    log "$tag: release has no $asset or SHA256SUMS"
+    return 1
+  fi
+  rm -rf "$tmp" && mkdir -p "$tmp"
+  if ! fetch_asset "$url_bin" "$tmp/$asset" || ! fetch_asset "$url_sum" "$tmp/SHA256SUMS"; then
+    log "$tag: download failed"; rm -rf "$tmp"; return 1
+  fi
+  if ! (cd "$tmp" && sha256sum --check --status SHA256SUMS); then
+    log "$tag: checksum mismatch"; rm -rf "$tmp"; return 1
+  fi
+  mv "$tmp/$asset" "$tmp/$NAME" && chmod 755 "$tmp/$NAME" && rm -f "$tmp/SHA256SUMS"
+  rm -rf "${REL:?}/$tag" && mv -T "$tmp" "$REL/$tag"
+}
+
+prune() {
+  local cur t
+  cur=$(current_tag)
+  find "$REL" -mindepth 1 -maxdepth 1 -type d ! -name '.*' -printf '%T@ %f\n' | sort -rn \
+    | awk '{print $2}' | tail -n +$((KEEP_RELEASES + 1)) | while read -r t; do
+      [ "$t" = "$cur" ] || rm -rf "${REL:?}/$t"
+    done
+}
+
+update() {
+  local cur rel tag
+  mkdir -p "$REL"
+  [ -f "$REL/pinned" ] && return 0
+  cur=$(current_tag)
+  rel=$(api "repos/$GITHUB_OWNER/$NAME/releases/latest") || { log "cannot read the latest release"; return 1; }
+  tag=$(jq -r '.tag_name // empty' <<<"$rel")
+  [ -n "$tag" ] || { log "latest release has no tag"; return 1; }
+  [ "$tag" = "$cur" ] && return 0
+  [ -f "$REL/$tag.failed" ] && return 0
+
+  log "installing $tag (installed: ${cur:-none})"
+  [ -x "$REL/$tag/$NAME" ] || download "$tag" "$rel" || return 1
+  activate "$tag"
+  restart_svc
+  if healthy; then
+    log "$tag installed"
+    prune
+    return 0
+  fi
+  touch "$REL/$tag.failed"
+  if [ -n "$cur" ]; then
+    activate "$cur"; restart_svc
+    log "$tag FAILED, rolled back to $cur"
+  else
+    log "$tag FAILED, nothing to roll back to"
+  fi
+  return 1
+}
+
+locked() { exec 9>"$LOCK"; flock 9; "$@"; local rc=$?; exec 9>&-; return $rc; }
+
+rollback() {
+  local cur prev
+  cur=$(current_tag)
+  prev=$(find "$REL" -mindepth 1 -maxdepth 1 -type d ! -name '.*' ! -name "$cur" -printf '%T@ %f\n' \
+    | sort -rn | awk 'NR==1{print $2}')
+  [ -n "$prev" ] || { echo "no previous release"; return 1; }
+  activate "$prev" && touch "$REL/pinned" && restart_svc
+  echo "rolled back $cur -> $prev, pinned (unpin to resume auto-update)"
+}
+
+load_conf
+case "${1:-}" in
+  --loop)
+    log "updater started"
+    # sleep in the background + wait: TERM from runit ends the wait at once
+    trap 'kill $! 2>/dev/null; log "updater stopped"; exit 0' TERM INT
+    while true; do
+      locked update
+      sleep "$UPDATE_INTERVAL" &
+      wait $!
+    done
+    ;;
+  "") locked update ;;
+  rollback) locked rollback ;;
+  pin) mkdir -p "$REL" && touch "$REL/pinned" && echo "pinned at $(current_tag)" ;;
+  unpin) rm -f "$REL/pinned" && echo "unpinned" ;;
+  versions)
+    echo "current: $(current_tag)$([ -f "$REL/pinned" ] && echo ' (pinned)')"
+    ls -1 "$REL" 2>/dev/null | grep -v '^current$'
+    ;;
+  *) echo "usage: $0 [--loop|rollback|pin|unpin|versions]"; exit 2 ;;
+esac

@@ -1,0 +1,24 @@
+#!/bin/sh
+# connect-refresher itself. Runs as user connref with group inet (3003): Android lets only members of
+# that group open sockets, and only uids below 10000 reach the network while the phone is in Doze.
+exec 2>&1
+P=/opt/services/connect-refresher
+bin=$P/releases/current/connect-refresher
+
+if [ ! -x "$bin" ]; then
+  echo "no release installed yet, waiting for the updater"
+  exec sleep 60
+fi
+if [ ! -f "$P/config.json" ]; then
+  echo "missing $P/config.json"
+  exec sleep 60
+fi
+
+# Hard memory limit (Android memory cgroup v1); GOMEMLIMIT is the soft one.
+cg=/dev/memcg/connect-refresher/refresher
+if ! { mkdir -p "$cg" && echo 32M > "$cg/memory.limit_in_bytes" && echo $$ > "$cg/cgroup.procs"; } 2>/dev/null; then
+  echo "WARN: memory limit not applied"
+fi
+export GOMEMLIMIT=24MiB
+
+exec chpst -u connref:connref:inet "$bin" -config "$P/config.json"

@@ -1,0 +1,12 @@
+{
+  "url": "https://httpbin.org/post",
+  "interval": "5m",
+  "timeout": "30s",
+  "run_on_start": true,
+  "headers": {
+    "Content-Type": "application/json",
+    "Authorization": "Bearer CHANGE_ME"
+  },
+  "body": "{\"action\": \"refresh\"}",
+  "log_response_body": false
+}

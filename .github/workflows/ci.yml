@@ -1,0 +1,51 @@
+# Every push / PR: vet + build (linux/arm64).
+# Push to "prod": also publishes the binary as a GitHub Release "prod-<run>-<sha>" (marked latest):
+#   connect-refresher-linux-arm64 and SHA256SUMS. The updater on the Note9 checks the latest release
+#   every 5 minutes and installs it by itself (see deploy/note9/README.md). The 10 newest prod releases are kept.
+name: ci
+
+on:
+  push:
+    branches: [main, prod]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write   # create releases
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+
+      - name: Vet, test, build (linux/arm64)
+        run: |
+          go vet ./...
+          go test ./...
+          mkdir -p publish
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "-s -w" -o publish/connect-refresher .
+
+      - name: Publish release
+        if: github.ref == 'refs/heads/prod'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          tag="prod-${GITHUB_RUN_NUMBER}-${GITHUB_SHA::7}"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "release $tag already exists (re-run)"
+            exit 0
+          fi
+          asset=connect-refresher-linux-arm64
+          cp publish/connect-refresher "$asset"
+          sha256sum "$asset" > SHA256SUMS
+          gh release create "$tag" "$asset" SHA256SUMS --target "$GITHUB_SHA" --latest \
+            --title "$tag" --notes "Commit ${GITHUB_SHA}"
+          gh release list --limit 100 --json tagName,createdAt \
+            --jq '[.[] | select(.tagName | startswith("prod-"))] | sort_by(.createdAt) | reverse | .[10:] | .[].tagName' \
+            | while read -r old; do gh release delete "$old" --yes --cleanup-tag; done
