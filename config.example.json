@@ -3,6 +3,9 @@
   "check_url": "https://portal.example.com/api/session/",
   "check_interval": "1m",
   "check_expect": "\"result\":true",
+  "session_duration": "30m",
+  "near_end_window": "2m",
+  "check_interval_near_end": "15s",
   "timeout": "30s",
   "run_on_start": true,
   "headers": {

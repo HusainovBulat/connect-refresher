@@ -62,7 +62,7 @@ func newTestRefresher(srv *httptest.Server) *refresher {
 		Headers:       map[string]string{"Content-Type": "application/json", "X-Test": "yes", "Content-Length": "999"},
 		RunOnStart:    &t,
 	}
-	return &refresher{cfg: cfg, body: []byte(`{"u":"x"}`), client: srv.Client()}
+	return &refresher{cfg: cfg, body: []byte(`{"u":"x"}`), client: srv.Client(), now: time.Now}
 }
 
 func TestCheckAndLogin(t *testing.T) {
@@ -127,5 +127,65 @@ func TestLoadConfigNeedsTrigger(t *testing.T) {
 	}
 	if time.Duration(cfg.CheckInterval) != time.Minute {
 		t.Fatalf("default check_interval = %v, want 1m", time.Duration(cfg.CheckInterval))
+	}
+}
+
+func TestNextCheckDelay(t *testing.T) {
+	base := time.Date(2026, 12, 3, 23, 0, 0, 0, time.UTC)
+	now := base
+	r := &refresher{
+		cfg: &Config{
+			CheckInterval:        Duration(time.Minute),
+			SessionDuration:      Duration(30 * time.Minute),
+			NearEndWindow:        Duration(2 * time.Minute),
+			CheckIntervalNearEnd: Duration(15 * time.Second),
+		},
+		now: func() time.Time { return now },
+	}
+	cases := []struct {
+		name  string
+		start time.Time
+		at    time.Duration // since base
+		want  time.Duration
+	}{
+		{"unknown start", time.Time{}, 0, time.Minute},
+		{"fresh session", base, 5 * time.Minute, time.Minute},
+		{"wake exactly at window start", base, 27*time.Minute + 30*time.Second, 30 * time.Second},
+		{"inside window", base, 28*time.Minute + 10*time.Second, 15 * time.Second},
+		{"overdue", base, 31 * time.Minute, 15 * time.Second},
+	}
+	for _, c := range cases {
+		r.sessionStart = c.start
+		now = base.Add(c.at)
+		if got := r.nextCheckDelay(); got != c.want {
+			t.Errorf("%s: got %v, want %v", c.name, got, c.want)
+		}
+	}
+}
+
+func TestSessionStartTracking(t *testing.T) {
+	p := &fakePortal{}
+	srv := httptest.NewServer(p)
+	defer srv.Close()
+	r := newTestRefresher(srv)
+	r.cfg.SessionDuration = Duration(30 * time.Minute)
+	r.cfg.NearEndWindow = Duration(2 * time.Minute)
+	r.cfg.CheckIntervalNearEnd = Duration(15 * time.Second)
+	now := time.Date(2026, 12, 3, 23, 0, 0, 0, time.UTC)
+	r.now = func() time.Time { return now }
+	ctx := context.Background()
+
+	r.checkAndLogin(ctx) // not connected -> our login opens the session
+	if !r.sessionStart.Equal(now) {
+		t.Fatalf("sessionStart = %v, want %v", r.sessionStart, now)
+	}
+
+	now = now.Add(33 * time.Minute) // still connected well past the expected end
+	r.checkAndLogin(ctx)
+	if !r.sessionStart.IsZero() {
+		t.Fatal("sessionStart not reset for a session that outlived session_duration")
+	}
+	if d := r.nextCheckDelay(); d != time.Minute {
+		t.Fatalf("delay after reset = %v, want 1m", d)
 	}
 }

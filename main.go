@@ -37,6 +37,12 @@ type Config struct {
 	CheckURL      string   `json:"check_url"`
 	CheckInterval Duration `json:"check_interval"`
 	CheckExpect   string   `json:"check_expect"`
+
+	// Optional: the portal ends a session SessionDuration after the login that opened it.
+	// From NearEndWindow before that moment the check runs every CheckIntervalNearEnd.
+	SessionDuration      Duration `json:"session_duration"`
+	NearEndWindow        Duration `json:"near_end_window"`
+	CheckIntervalNearEnd Duration `json:"check_interval_near_end"`
 }
 
 // Duration accepts Go duration strings in JSON, e.g. "30s", "5m", "1h30m".
@@ -76,6 +82,20 @@ func loadConfig(path string) (*Config, []byte, error) {
 	if cfg.CheckURL != "" && cfg.CheckInterval == 0 {
 		cfg.CheckInterval = Duration(time.Minute)
 	}
+	if cfg.SessionDuration < 0 || cfg.NearEndWindow < 0 || cfg.CheckIntervalNearEnd < 0 {
+		return nil, nil, errors.New("config: session settings must not be negative")
+	}
+	if cfg.SessionDuration > 0 {
+		if cfg.CheckURL == "" {
+			return nil, nil, errors.New("config: session_duration needs check_url")
+		}
+		if cfg.NearEndWindow == 0 {
+			cfg.NearEndWindow = Duration(2 * time.Minute)
+		}
+		if cfg.CheckIntervalNearEnd == 0 {
+			cfg.CheckIntervalNearEnd = Duration(15 * time.Second)
+		}
+	}
 	if cfg.CheckURL == "" && cfg.Interval == 0 {
 		return nil, nil, errors.New("config: set interval (e.g. \"15m\") or check_url, or both")
 	}
@@ -106,6 +126,25 @@ type refresher struct {
 	client *http.Client
 	// connected is the result of the last check: nil before the first one.
 	connected *bool
+	// sessionStart is when our login opened the current session; zero if unknown
+	// (e.g. the session was already open at startup).
+	sessionStart time.Time
+	now          func() time.Time
+}
+
+// nextCheckDelay: check_interval normally; check_interval_near_end from near_end_window before
+// the expected end of the session (and after it, until the session is seen lost).
+func (r *refresher) nextCheckDelay() time.Duration {
+	normal := time.Duration(r.cfg.CheckInterval)
+	if r.sessionStart.IsZero() || r.cfg.SessionDuration <= 0 {
+		return normal
+	}
+	fastFrom := r.sessionStart.Add(time.Duration(r.cfg.SessionDuration) - time.Duration(r.cfg.NearEndWindow))
+	until := fastFrom.Sub(r.now())
+	if until <= 0 {
+		return time.Duration(r.cfg.CheckIntervalNearEnd)
+	}
+	return min(normal, until)
 }
 
 func (r *refresher) newRequest(ctx context.Context, method, url string, body []byte) (*http.Request, error) {
@@ -197,16 +236,34 @@ func (r *refresher) checkAndLogin(ctx context.Context) {
 			slog.Info("session active")
 		}
 		r.connected = &ok
+		// The session lives longer than expected (opened by someone else, or the portal changed):
+		// forget its start, back to the normal interval until it is lost.
+		if !r.sessionStart.IsZero() && r.cfg.SessionDuration > 0 &&
+			r.now().After(r.sessionStart.Add(time.Duration(r.cfg.SessionDuration+r.cfg.NearEndWindow))) {
+			slog.Warn("session outlived session_duration", "opened", r.sessionStart.Format(time.TimeOnly))
+			r.sessionStart = time.Time{}
+		}
 		return
 	}
 	if r.connected == nil || *r.connected {
-		slog.Warn("session lost", "check", detail)
+		lived := ""
+		if !r.sessionStart.IsZero() {
+			lived = r.now().Sub(r.sessionStart).Round(time.Second).String()
+		}
+		slog.Warn("session lost", "lived", lived, "check", detail)
 	}
 	r.connected = &ok
+	r.sessionStart = time.Time{}
+	loginAt := r.now()
 	if r.login(ctx, "session lost") {
 		// re-check now: a successful login answer does not always mean the session is open
 		if ok2, d2 := r.check(ctx); ok2 {
-			slog.Info("session restored")
+			r.sessionStart = loginAt
+			attrs := []any{}
+			if r.cfg.SessionDuration > 0 {
+				attrs = append(attrs, "expected_end", loginAt.Add(time.Duration(r.cfg.SessionDuration)).Format(time.TimeOnly))
+			}
+			slog.Info("session restored", attrs...)
 			r.connected = &ok2
 		} else if ctx.Err() == nil {
 			slog.Warn("still not connected after login", "check", d2)
@@ -216,10 +273,11 @@ func (r *refresher) checkAndLogin(ctx context.Context) {
 
 func (r *refresher) run(ctx context.Context) {
 	var checkC, loginC <-chan time.Time
+	var checkT *time.Timer
 	if r.cfg.CheckURL != "" {
-		t := time.NewTicker(time.Duration(r.cfg.CheckInterval))
-		defer t.Stop()
-		checkC = t.C
+		checkT = time.NewTimer(time.Duration(r.cfg.CheckInterval))
+		defer checkT.Stop()
+		checkC = checkT.C
 	}
 	if r.cfg.Interval > 0 {
 		t := time.NewTicker(time.Duration(r.cfg.Interval))
@@ -234,6 +292,9 @@ func (r *refresher) run(ctx context.Context) {
 			r.login(ctx, "start")
 		}
 	}
+	if checkT != nil {
+		checkT.Reset(r.nextCheckDelay())
+	}
 	for {
 		select {
 		case <-ctx.Done():
@@ -241,6 +302,7 @@ func (r *refresher) run(ctx context.Context) {
 			return
 		case <-checkC:
 			r.checkAndLogin(ctx)
+			checkT.Reset(r.nextCheckDelay())
 		case <-loginC:
 			r.login(ctx, "interval")
 		}
@@ -261,7 +323,7 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	r := &refresher{cfg: cfg, body: body, client: &http.Client{Timeout: time.Duration(cfg.Timeout)}}
+	r := &refresher{cfg: cfg, body: body, client: &http.Client{Timeout: time.Duration(cfg.Timeout)}, now: time.Now}
 	if *once {
 		r.login(ctx, "once")
 		return
@@ -269,6 +331,8 @@ func main() {
 
 	slog.Info("started", "url", cfg.URL,
 		"interval", time.Duration(cfg.Interval).String(),
-		"check_url", cfg.CheckURL, "check_interval", time.Duration(cfg.CheckInterval).String())
+		"check_url", cfg.CheckURL, "check_interval", time.Duration(cfg.CheckInterval).String(),
+		"session_duration", time.Duration(cfg.SessionDuration).String(),
+		"near_end", time.Duration(cfg.CheckIntervalNearEnd).String()+" in last "+time.Duration(cfg.NearEndWindow).String())
 	r.run(ctx)
 }

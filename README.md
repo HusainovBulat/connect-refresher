@@ -19,7 +19,17 @@ Copy `config.example.json` to `config.json` and fill it in:
 | `check_expect`      | no       | Text the check answer must contain, e.g. `"\"result\":true"`   |
 | `interval`          | *        | Send the POST on a timer: `"30s"`, `"5m"`, `"1h30m"`           |
 
+| `session_duration`  | no       | Portal session length from the login that opened it, e.g. `"30m"` |
+| `near_end_window`   | no       | How long before the expected end to check faster, default `"2m"` |
+| `check_interval_near_end` | no | Check interval inside that window (and after the end), default `"15s"` |
+
 \* at least one of `check_url` and `interval`.
+
+With `session_duration`, the program remembers when its own login opened the session and checks
+every `check_interval_near_end` from `near_end_window` before the expected end until it sees the
+session lost. Until its first own login (e.g. the session was already open at start) it checks at
+`check_interval`. A session that outlives `session_duration` + `near_end_window` is treated as unknown
+again.
 
 | Field               | Required | Description                                                    |
 |---------------------|----------|----------------------------------------------------------------|
