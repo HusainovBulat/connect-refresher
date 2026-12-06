@@ -14,7 +14,7 @@ if ! id connref >/dev/null 2>&1; then
 fi
 
 mkdir -p "$P/bin" "$P/lib" "$P/releases" /var/log/connect-refresher
-install -m 755 bin/connect-refresher-update "$P/bin/"
+install -m 755 bin/connect-refresher-update bin/set-github-token "$P/bin/"
 install -m 755 lib/run-log.sh "$P/lib/"
 install -m 755 startup.sh "$P/"
 for svc in refresher updater; do

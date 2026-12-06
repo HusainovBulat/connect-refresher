@@ -1,0 +1,31 @@
+#!/bin/bash
+# Asks for a GitHub token (hidden input), checks it against the API and saves it as GITHUB_TOKEN in
+# updater.env (chmod 600, other settings kept), then restarts the updater. Run as root in the chroot,
+# interactively (the token never appears on the command line or in a log):
+#   ssh -t agent.note9 'su -c "/data/adb/magisk/busybox chroot /data/local/ubuntu /bin/bash /opt/services/connect-refresher/bin/set-github-token"'
+set -euo pipefail
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+P=/opt/services/connect-refresher
+ENV=$P/updater.env
+
+[ -t 0 ] || { echo "run it interactively (ssh -t)"; exit 2; }
+read -rsp "GitHub token: " TOKEN; echo
+[ -n "$TOKEN" ] || { echo "empty, nothing changed"; exit 1; }
+
+code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 30 \
+  -H "Authorization: Bearer $TOKEN" https://api.github.com/rate_limit) || true
+if [ "$code" != 200 ]; then
+  echo "GitHub answered $code for this token, nothing changed"; exit 1
+fi
+
+umask 077
+tmp=$(mktemp "$ENV.XXXXXX")
+[ -f "$ENV" ] && grep -v '^GITHUB_TOKEN=' "$ENV" > "$tmp" || true
+printf 'GITHUB_TOKEN=%s\n' "$TOKEN" >> "$tmp"
+chmod 600 "$tmp"
+mv "$tmp" "$ENV"
+echo "saved to $ENV"
+
+SVDIR=$P/services sv restart updater
+curl -s --max-time 30 -H "Authorization: Bearer $TOKEN" https://api.github.com/rate_limit |
+  grep -m1 -A3 '"core"' | tr -d ' \n'; echo
