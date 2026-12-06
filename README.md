@@ -7,6 +7,12 @@ With `check_url` it GETs that address every `check_interval`; when the answer is
 contain `check_expect`, it sends the login at once and checks again. Only state changes are logged
 (`session lost`, `login ok`, `session restored`). With `interval` it also sends the login on a timer.
 
+DNS is asked only for the first connection to a host: the address that worked is cached in memory
+and used for as long as it answers (within 5 s), until the restart. When it stops answering, DNS is
+asked again and a working address replaces it; if DNS fails too, the old address is kept and tried
+first next time. So a slow or dead DNS (e.g. through a VPN while the portal session is lost) does not
+break the checks and the login. HTTPS still checks the certificate against the host name.
+
 ## Configuration
 
 Copy `config.example.json` to `config.json` and fill it in:

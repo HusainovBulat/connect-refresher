@@ -309,6 +309,14 @@ func (r *refresher) run(ctx context.Context) {
 	}
 }
 
+// newClient connects through the address cache, so DNS is asked only for the first connection
+// and when the cached address stops answering.
+func newClient(cfg *Config) *http.Client {
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.DialContext = newCachingDialer().DialContext
+	return &http.Client{Timeout: time.Duration(cfg.Timeout), Transport: tr}
+}
+
 func main() {
 	configPath := flag.String("config", "config.json", "path to JSON config file")
 	once := flag.Bool("once", false, "send a single login request and exit")
@@ -323,7 +331,7 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	r := &refresher{cfg: cfg, body: body, client: &http.Client{Timeout: time.Duration(cfg.Timeout)}, now: time.Now}
+	r := &refresher{cfg: cfg, body: body, client: newClient(cfg), now: time.Now}
 	if *once {
 		r.login(ctx, "once")
 		return
